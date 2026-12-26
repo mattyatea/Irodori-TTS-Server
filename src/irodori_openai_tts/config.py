@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     codec_precision: str = "fp32"
     codec_deterministic_encode: bool = True
     codec_deterministic_decode: bool = True
+    fast_int8_engine: bool = False
+    fixed_lora_adapter: str | None = None
+    fixed_voice_caption: str | None = None
+    fixed_style_caption: str | None = None
+    output_sample_rate: int | None = None
     preload: bool = False
     model_load_timeout: float = 300.0
     max_concurrent_synthesis: int = 1

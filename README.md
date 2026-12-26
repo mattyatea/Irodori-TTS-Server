@@ -669,6 +669,11 @@ All environment variables use the `IRODORI_` prefix. Request fields override the
 | `IRODORI_CODEC_DEVICE` | `auto` | `auto`, `cuda`, `mps`, or `cpu`. |
 | `IRODORI_MODEL_PRECISION` | `fp32` | `fp32` or `bf16`. |
 | `IRODORI_CODEC_PRECISION` | `fp32` | `fp32` or `bf16`. |
+| `IRODORI_FAST_INT8_ENGINE` | `false` | Enable the fixed-condition W8A8+SmoothQuant CUDA-Graphed RF engine (`FastInt8RFEngine`, NVIDIA CUDA `sm_75+`). Falls back to the standard runtime if unsupported. |
+| `IRODORI_FIXED_LORA_ADAPTER` | unset | Optional PEFT LoRA adapter directory merged into weights when `IRODORI_FAST_INT8_ENGINE=true`. |
+| `IRODORI_FIXED_VOICE_CAPTION` | unset | Optional fixed Voice caption precomputed at startup when `IRODORI_FAST_INT8_ENGINE=true`. |
+| `IRODORI_FIXED_STYLE_CAPTION` | unset | Optional fixed Style caption precomputed at startup when `IRODORI_FAST_INT8_ENGINE=true`. |
+| `IRODORI_OUTPUT_SAMPLE_RATE` | unset | Optional output sample rate (e.g. `24000`) resampled directly on GPU after SilentCipher watermarking when `IRODORI_FAST_INT8_ENGINE=true`. Unset keeps the native codec sample rate. |
 | `IRODORI_PRELOAD` | `false` | Load the model during startup. |
 | `IRODORI_MODEL_LOAD_TIMEOUT` | `300` | Seconds to wait for model loading. |
 | `IRODORI_MAX_CONCURRENT_SYNTHESIS` | `1` | Maximum simultaneous synthesis jobs. |

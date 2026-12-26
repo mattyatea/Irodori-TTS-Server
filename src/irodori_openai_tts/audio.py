@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import struct
 import subprocess
 from io import BytesIO
 from pathlib import Path
@@ -40,6 +41,28 @@ def encode_audio(audio: torch.Tensor, sample_rate: int, response_format: str) ->
     if fmt == "pcm":
         pcm = (wav.squeeze(0).numpy() * 32767.0).astype("<i2", copy=False)
         return pcm.tobytes()
+
+    if fmt == "wav" and wav.shape[0] == 1:
+        pcm_bytes = (wav.squeeze(0).numpy() * 32767.0).astype("<i2", copy=False).tobytes()
+        n_bytes = len(pcm_bytes)
+        sr = int(sample_rate)
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + n_bytes,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            1,
+            sr,
+            sr * 2,
+            2,
+            16,
+            b"data",
+            n_bytes,
+        )
+        return header + pcm_bytes
 
     if fmt in {"wav", "flac", "mp3", "opus"}:
         try:

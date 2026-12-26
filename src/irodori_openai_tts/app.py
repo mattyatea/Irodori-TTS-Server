@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from irodori_tts.fast_int8_engine import encode_pcm_or_wav
 from irodori_tts.inference_runtime import SamplingRequest, SamplingResult
 from irodori_tts.text_normalization import SCOPED_ANNOTATION_TAGS
 
@@ -74,7 +75,7 @@ class IrodoriOptions(BaseModel):
     ref_normalize_db: float | None = None
     ref_ensure_max: bool | None = None
     num_steps: int | None = None
-    t_schedule_mode: Literal["linear", "sway"] | None = None
+    t_schedule_mode: Literal["linear", "nonuniform", "sway"] | None = None
     sway_coeff: float | None = None
     num_candidates: int | None = None
     decode_mode: Literal["sequential", "batch"] | None = None
@@ -208,6 +209,8 @@ def health() -> dict[str, Any]:
             "loaded": runtime_manager.is_loaded,
             "loading": runtime_manager.is_loading,
             "checkpoint": runtime_manager.checkpoint_path,
+            "fast_int8_engine": settings.fast_int8_engine,
+            "engine_mode": getattr(runtime_manager, "engine_mode", None),
             "load_timeout": settings.model_load_timeout,
             "max_concurrent_synthesis": settings.max_concurrent_synthesis,
             "synthesis_wait_timeout": settings.synthesis_wait_timeout,
@@ -340,7 +343,7 @@ def delete_voice(voice_id: str) -> dict[str, Any]:
 
 
 @app.post("/v1/audio/speech", dependencies=[Depends(require_auth)])
-async def create_speech(payload: SpeechRequest) -> Response:
+async def create_speech(payload: SpeechRequest, request: Request) -> Response:
     _validate_speech_payload(payload)
     stream_as_sse = _stream_format_is_sse(payload.stream_format)
 
@@ -381,37 +384,66 @@ async def create_speech(payload: SpeechRequest) -> Response:
         runtime = await _run_blocking(runtime_manager.get)
     except RuntimeLoadTimeoutError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if _is_fast_int8_runtime(runtime) and not runtime.can_handle_request(sampling_request):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Request options are incompatible with IRODORI_FAST_INT8_ENGINE fixed-condition "
+                "mode (requires matching steps/schedule/captions/adapter and no reference or "
+                "continuation audio)."
+            ),
+        )
     synthesis_semaphore = None
     if settings.max_batch_size <= 1:
         synthesis_semaphore = await _acquire_synthesis_slot()
     try:
-        result = await _synthesize_chunks(runtime, sampling_request, chunks)
+        if (
+            _is_fast_int8_runtime(runtime)
+            and settings.max_batch_size <= 1
+            and response_format in {"pcm", "wav"}
+        ):
+            fast_out = await _synthesize_fast_int8_chunks(
+                runtime,
+                sampling_request,
+                chunks,
+                response_format=response_format,
+                request=request,
+            )
+            if fast_out is None:
+                return Response(status_code=499)
+            audio_bytes, audio_seconds, used_seed, total_to_decode, messages = fast_out
+        else:
+            result = await _synthesize_chunks(runtime, sampling_request, chunks)
+            audio_bytes = await _run_blocking(
+                encode_audio,
+                result.audio,
+                result.sample_rate,
+                response_format,
+            )
+            audio_seconds = _audio_duration_seconds(result.audio, result.sample_rate)
+            used_seed = result.used_seed
+            total_to_decode = result.total_to_decode
+            messages = result.messages
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
         if synthesis_semaphore is not None:
             _release_synthesis_slot(synthesis_semaphore)
-    audio_bytes = await _run_blocking(
-        encode_audio,
-        result.audio,
-        result.sample_rate,
-        response_format,
-    )
     logger.info(
         "speech synthesis completed: elapsed=%.2fs audio_seconds=%.2f bytes=%d seed=%s",
         time.perf_counter() - request_started_at,
-        _audio_duration_seconds(result.audio, result.sample_rate),
+        audio_seconds,
         len(audio_bytes),
-        result.used_seed,
+        used_seed,
     )
 
     headers = {
         "Content-Disposition": f'attachment; filename="speech.{response_format}"',
-        "X-Irodori-Seed": str(result.used_seed),
-        "X-Irodori-Total-To-Decode": f"{result.total_to_decode:.6f}",
+        "X-Irodori-Seed": str(used_seed),
+        "X-Irodori-Total-To-Decode": f"{total_to_decode:.6f}",
     }
-    if result.messages:
-        headers["X-Irodori-Messages"] = " | ".join(result.messages)[0:4096]
+    if messages:
+        headers["X-Irodori-Messages"] = " | ".join(messages)[0:4096]
 
     return Response(
         content=audio_bytes,
@@ -542,6 +574,8 @@ def _resolve_voice(payload: SpeechRequest) -> VoiceSpec:
         # A voice caption is a speaker source of its own: without a requested voice it
         # replaces the default voice instead of conflicting with it.
         return VoiceSpec(voice_id="request", no_ref=True)
+    if payload.voice is None and settings.fast_int8_engine:
+        return VoiceSpec(voice_id="fixed", no_ref=True)
     try:
         voice = voice_registry.resolve(payload.voice)
     except KeyError as exc:
@@ -566,6 +600,85 @@ def _audio_duration_seconds(audio: Any, sample_rate: int) -> float:
 async def _run_blocking(func: Any, *args: Any, **kwargs: Any) -> Any:
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, partial(func, *args, **kwargs))
+
+
+class _ClientDisconnectedError(Exception):
+    pass
+
+
+def _is_fast_int8_runtime(runtime: Any) -> bool:
+    return hasattr(runtime, "can_handle_request") and hasattr(runtime, "synthesize_audio_gpu")
+
+
+async def _synthesize_fast_int8_chunks(
+    runtime: Any,
+    sampling_request: SamplingRequest,
+    chunks: list[str],
+    *,
+    response_format: str,
+    request: Request,
+) -> tuple[bytes, float, int, float, list[str]] | None:
+    """Run fast GPU synthesis with client-disconnect cancellation and direct PCM/WAV encoding."""
+    stopped = threading.Event()
+
+    def _on_step(_done: int, _total: int) -> None:
+        if stopped.is_set():
+            raise _ClientDisconnectedError()
+
+    def _run() -> tuple[bytes, float, int, float, list[str]]:
+        t0 = time.perf_counter()
+        wavs: list[torch.Tensor] = []
+        used_seed = 0
+        sample_rate = int(getattr(runtime, "sample_rate", 48000))
+        try:
+            for index, chunk in enumerate(chunks, start=1):
+                if len(chunks) > 1:
+                    logger.info(
+                        "speech chunk %d/%d started: chars=%d", index, len(chunks), len(chunk)
+                    )
+                chunk_req = sampling_request if len(chunks) == 1 else replace(sampling_request, text=chunk)
+                wav_gpu, chunk_seed, sample_rate = runtime.synthesize_audio_gpu(
+                    chunk, chunk_req, step_callback=_on_step
+                )
+                if index == 1:
+                    used_seed = int(chunk_seed)
+                wavs.append(wav_gpu)
+            merged = wavs[0] if len(wavs) == 1 else torch.cat(wavs, dim=-1)
+            audio_bytes = encode_pcm_or_wav(merged, response_format, sample_rate)
+            audio_seconds = _audio_duration_seconds(merged, sample_rate)
+            elapsed = time.perf_counter() - t0
+            messages: list[str] = []
+            watermarker = getattr(runtime, "watermarker", None)
+            if watermarker is not None and not getattr(watermarker, "ready", True):
+                messages.append(
+                    "warning: SilentCipher watermark is unavailable; generated audio was not "
+                    "watermarked."
+                )
+            return audio_bytes, audio_seconds, used_seed, elapsed, messages
+        finally:
+            if _empty_cache_due():
+                _release_device_cache(runtime)
+
+    async def _watch_disconnect() -> None:
+        while not stopped.is_set():
+            if await request.is_disconnected():
+                stopped.set()
+                return
+            await asyncio.sleep(0.02)
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
+        return await _run_blocking(_run)
+    except _ClientDisconnectedError:
+        logger.info("speech synthesis aborted: client disconnected")
+        return None
+    finally:
+        stopped.set()
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
 
 
 def _synthesize_once(runtime: Any, request: SamplingRequest) -> SamplingResult:
@@ -1045,14 +1158,17 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
     if seconds is not None and payload.speed != 1.0:
         seconds = _as_float(seconds, "seconds") / float(payload.speed)
 
+    default_voice_caption = settings.fixed_voice_caption if settings.fast_int8_engine else None
+    default_style_caption = settings.fixed_style_caption if settings.fast_int8_engine else None
+
     return SamplingRequest(
         text=payload.input,
         voice_caption=_as_optional_str(
-            _coalesce(opts.voice_caption, _extra(payload, "voice_caption"), None),
+            _coalesce(opts.voice_caption, _extra(payload, "voice_caption"), default_voice_caption),
             "voice_caption",
         ),
         style_caption=_as_optional_str(
-            _coalesce(opts.style_caption, _extra(payload, "style_caption"), None),
+            _coalesce(opts.style_caption, _extra(payload, "style_caption"), default_style_caption),
             "style_caption",
         ),
         original_text=_as_optional_str(
